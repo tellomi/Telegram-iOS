@@ -50,40 +50,43 @@ final class ListViewTopReorderTests: XCTestCase {
 
     override func tearDown() {
         self.retainedWindow = nil
+        ListViewImpl.toleratesNilDisplayLink = false
         super.tearDown()
     }
 
-    /// Line probe for head 2dab5041: the first case trapped with signal 5 before
-    /// `reorder-diag: host window ready`, so `UIScreen.main` and `UIWindow` were
-    /// not separated. Each step is flushed before the call. A caught SIGTRAP
-    /// writes a backtrace. The frame assertions are unchanged.
+    /// Head 06bd644506 printed `after UIWindow(frame:)`, then `before makeKeyAndVisible`,
+    /// then `caught-signal` inside `BKSHIDEventDeliveryManager`. The window stays, and
+    /// it is not made key. Frame assertions still go through `ListView.transaction`.
+    /// A caught SIGTRAP writes a backtrace.
     private func hostContentView() -> UIView {
         signal(SIGTRAP, reorderTrapHandler)
         signal(SIGABRT, reorderTrapHandler)
+        ListViewImpl.toleratesNilDisplayLink = true
         reorderDiag("before UIScreen.main")
         let screen = UIScreen.main.bounds
         reorderDiag("after UIScreen.main \(screen.width)x\(screen.height)")
-        let frame = screen.width > 1 ? screen : CGRect(x: 0, y: 0, width: self.width, height: self.height)
+        let frame = CGRect(x: 0, y: 0, width: self.width, height: self.height)
         reorderDiag("before UIWindow(frame:)")
         let window = UIWindow(frame: frame)
         reorderDiag("after UIWindow(frame:)")
         reorderDiag("before rootViewController")
-        window.rootViewController = UIViewController()
-        reorderDiag("before makeKeyAndVisible")
-        window.makeKeyAndVisible()
-        reorderDiag("after makeKeyAndVisible key=\(window.isKeyWindow)")
+        let controller = UIViewController()
+        window.rootViewController = controller
+        reorderDiag("after rootViewController")
+        reorderDiag("skipped makeKeyAndVisible")
+        reorderDiag("before controller.view")
+        let view = controller.view
+        reorderDiag("after controller.view load")
+        view.frame = frame
+        reorderDiag("after controller.view \(view.bounds.width)x\(view.bounds.height) key=\(window.isKeyWindow)")
         self.retainedWindow = window
-        XCTAssertTrue(window.isKeyWindow)
-        let view = window.rootViewController?.view
-        XCTAssertNotNil(view)
-        return view!
+        return view
     }
 
     private func makeList(preserves: Bool) -> ListViewImpl {
         let frame = CGRect(x: 0, y: 0, width: self.width, height: self.height)
         let content = self.hostContentView()
-        fputs("reorder-diag: host window ready\n", stderr)
-        fflush(stderr)
+        reorderDiag("host view ready")
         fputs("reorder-diag: creating ListViewImpl\n", stderr)
         fflush(stderr)
         let list = ListViewImpl()
@@ -119,6 +122,8 @@ final class ListViewTopReorderTests: XCTestCase {
             drained.fulfill()
         }
         wait(for: [drained], timeout: 5)
+        let rowMinY = list.itemNodeAtIndex(0)?.frame.minY
+        reorderDiag("transaction done row0=\(rowMinY.map { "\($0)" } ?? "nil")")
     }
 
     private func populate(_ list: ListViewImpl, heights: [CGFloat]) {

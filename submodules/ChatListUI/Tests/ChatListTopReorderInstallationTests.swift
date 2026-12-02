@@ -1,8 +1,9 @@
+import Darwin
 import UIKit
 import XCTest
 import ObjectiveC
 import SwiftSignalKit
-import Display
+@testable import Display
 import AccountContext
 import AnimationCache
 import MultiAnimationRenderer
@@ -11,6 +12,21 @@ import TelegramPresentationData
 import TelegramUIPreferences
 import AppBundle
 @testable import ChatListUI
+
+private func reorderDiag(_ step: String) {
+    fputs("reorder-diag: \(step)\n", stderr)
+    fflush(stderr)
+}
+
+private let reorderTrapHandler: @convention(c) (Int32) -> Void = { _ in
+    fputs("reorder-diag: caught-signal\n", stderr)
+    let storage = UnsafeMutablePointer<UnsafeMutableRawPointer?>.allocate(capacity: 64)
+    let count = backtrace(storage, 64)
+    backtrace_symbols_fd(storage, count, STDERR_FILENO)
+    fflush(stderr)
+    storage.deallocate()
+    _exit(11)
+}
 
 public final class ReorderProbeSharedAccountContext: SharedAccountContext {
 }
@@ -87,6 +103,7 @@ final class ChatListTopReorderInstallationTests: XCTestCase {
 
     override func tearDown() {
         self.retainedWindow = nil
+        ListViewImpl.toleratesNilDisplayLink = false
         ChatListTopReorderPreservation.returnAfterInstall = false
         ChatListTopReorderPreservation.enabled = true
         super.tearDown()
@@ -111,37 +128,59 @@ final class ChatListTopReorderInstallationTests: XCTestCase {
         }
     }
 
+    /// Head 06bd644506 died with signal 5 in this case and printed no
+    /// `reorder-diag`, because the first write was after `makeKeyAndVisible`.
+    /// The Display test on that head got through `UIWindow(frame:)` and trapped
+    /// in `makeKeyAndVisible`. This case now flushes each UIKit call and does not
+    /// make the window key. `ChatListNode.init` still installs the flag, then a
+    /// real `ListView.transaction` checks frames.
     private func hostContentView() -> UIView {
+        signal(SIGTRAP, reorderTrapHandler)
+        signal(SIGABRT, reorderTrapHandler)
+        ListViewImpl.toleratesNilDisplayLink = true
+        reorderDiag("before UIScreen.main")
         let screen = UIScreen.main.bounds
-        let frame = screen.width > 1 ? screen : CGRect(x: 0, y: 0, width: self.width, height: self.height)
+        reorderDiag("after UIScreen.main \(screen.width)x\(screen.height)")
+        let frame = CGRect(x: 0, y: 0, width: self.width, height: self.height)
+        reorderDiag("before UIWindow(frame:)")
         let window = UIWindow(frame: frame)
-        window.rootViewController = UIViewController()
-        window.makeKeyAndVisible()
+        reorderDiag("after UIWindow(frame:)")
+        reorderDiag("before rootViewController")
+        let controller = UIViewController()
+        window.rootViewController = controller
+        reorderDiag("after rootViewController")
+        reorderDiag("skipped makeKeyAndVisible")
+        reorderDiag("before controller.view")
+        let view = controller.view
+        reorderDiag("after controller.view load")
+        view.frame = frame
+        reorderDiag("after controller.view \(view.bounds.width)x\(view.bounds.height) key=\(window.isKeyWindow)")
         self.retainedWindow = window
-        XCTAssertTrue(window.isKeyWindow)
-        let view = window.rootViewController?.view
-        XCTAssertNotNil(view)
-        return view!
+        return view
     }
 
     private func makeInstalledNode(enabled: Bool) -> ChatListNode {
         let frame = CGRect(x: 0, y: 0, width: self.width, height: self.height)
         let content = self.hostContentView()
-        fputs("reorder-diag: host window ready\n", stderr)
-        fflush(stderr)
+        reorderDiag("host view ready")
         ChatListTopReorderPreservation.enabled = enabled
         ChatListTopReorderPreservation.returnAfterInstall = true
-        fputs("reorder-diag: creating ChatListNode\n", stderr)
-        fflush(stderr)
+        reorderDiag("before presentation theme")
+        let theme = defaultPresentationTheme
+        reorderDiag("before presentation strings")
+        let strings = defaultPresentationStrings
+        reorderDiag("before account context")
+        let context = ReorderProbeAccountContext()
+        reorderDiag("creating ChatListNode")
         let node = ChatListNode(
-            context: ReorderProbeAccountContext(),
+            context: context,
             location: .chatList(groupId: .root),
             previewing: false,
             fillPreloadItems: false,
             mode: .chatList(appendContacts: false),
-            theme: defaultPresentationTheme,
+            theme: theme,
             fontSize: .regular,
-            strings: defaultPresentationStrings,
+            strings: strings,
             dateTimeFormat: self.dateFormat,
             nameSortOrder: .firstLast,
             nameDisplayOrder: .firstLast,
@@ -152,8 +191,7 @@ final class ChatListTopReorderInstallationTests: XCTestCase {
             autoSetReady: false,
             isMainTab: nil
         )
-        fputs("reorder-diag: ChatListNode created\n", stderr)
-        fflush(stderr)
+        reorderDiag("ChatListNode created preserves=\(node.preservesTopDownInsert)")
         node.useMainQueueTransactions = true
         node.frame = frame
         content.addSubview(node.view)
@@ -180,6 +218,8 @@ final class ChatListTopReorderInstallationTests: XCTestCase {
             drained.fulfill()
         }
         wait(for: [drained], timeout: 5)
+        let rowMinY = list.itemNodeAtIndex(0)?.frame.minY
+        reorderDiag("transaction done row0=\(rowMinY.map { "\($0)" } ?? "nil")")
     }
 
     private func populate(_ list: ChatListNode) {
