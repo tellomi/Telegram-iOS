@@ -75,8 +75,16 @@ final class ListViewTopReorderTests: XCTestCase {
         reorderDiag("after rootViewController")
         reorderDiag("skipped makeKeyAndVisible")
         reorderDiag("before controller.view")
-        let view = controller.view
-        reorderDiag("after controller.view load")
+        // `view` is UIView? on the Xcode 27.2 SDK. Leaving it optional makes
+        // `.frame` resolve to SwiftUI's Optional.frame(width:height:alignment:)
+        // even though this file does not import SwiftUI. Bind a UIView first.
+        let loaded: UIView? = controller.view
+        reorderDiag("after controller.view load \(loaded == nil ? "nil" : "present")")
+        guard let view = loaded else {
+            reorderDiag("controller.view nil")
+            XCTFail("host view controller has no view")
+            return UIView(frame: frame)
+        }
         view.frame = frame
         reorderDiag("after controller.view \(view.bounds.width)x\(view.bounds.height) key=\(window.isKeyWindow)")
         self.retainedWindow = window
