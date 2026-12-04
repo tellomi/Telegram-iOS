@@ -7,6 +7,7 @@ import SwiftSignalKit
 import AccountContext
 import AnimationCache
 import MultiAnimationRenderer
+import Postbox
 import TelegramCore
 import TelegramPresentationData
 import TelegramUIPreferences
@@ -289,7 +290,7 @@ final class ChatListTopReorderInstallationTests: XCTestCase {
         let locations: [(ChatListControllerLocation, ChatListFilter?)] = [
             (.chatList(groupId: .root), nil),
             (.chatList(groupId: .archive), nil),
-            (.forum(peerId: PeerId(1)), nil),
+            (.forum(peerId: EnginePeer.Id(1)), nil),
             (.chatList(groupId: .root), .allChats)
         ]
         for (location, filter) in locations {

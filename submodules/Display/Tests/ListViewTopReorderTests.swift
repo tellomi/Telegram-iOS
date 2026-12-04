@@ -356,7 +356,7 @@ final class ListViewTopReorderTests: XCTestCase {
     func testTenAlternatingPromotionsKeepTheCollapsedTitleEdge() {
         let row: CGFloat = 76
         let counts = [4, 8, 20]
-        let scrolls = [54, 54 + 96]
+        let scrolls: [CGFloat] = [54, 54 + 96]
         for count in counts {
             for delta in scrolls {
                 let list = self.makeList(preserves: true)
