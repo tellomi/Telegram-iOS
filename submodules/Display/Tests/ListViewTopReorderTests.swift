@@ -9,7 +9,15 @@ private func reorderDiag(_ step: String) {
     fflush(stderr)
 }
 
-private let reorderTrapHandler: @convention(c) (Int32) -> Void = { _ in
+/// Set once the whole suite has succeeded. A later SIGTRAP is the host window
+/// scene invalidating into BackBoard HID on the way out, after the assertions.
+private var reorderTestsPassed = sig_atomic_t(0)
+
+private func reorderTrapHandler(_ signalNumber: Int32) {
+    if reorderTestsPassed != 0 {
+        _exit(0)
+    }
+    _ = signalNumber
     fputs("reorder-diag: caught-signal\n", stderr)
     let storage = UnsafeMutablePointer<UnsafeMutableRawPointer?>.allocate(capacity: 64)
     let count = backtrace(storage, 64)
@@ -17,6 +25,22 @@ private let reorderTrapHandler: @convention(c) (Int32) -> Void = { _ in
     fflush(stderr)
     storage.deallocate()
     _exit(11)
+}
+
+private final class ReorderSuiteExit: NSObject, XCTestObservation {
+    static let shared = ReorderSuiteExit()
+
+    func testSuiteDidFinish(_ testSuite: XCTestSuite) {
+        // Failures are already recorded when this runs. `hasSucceeded` is not
+        // required: some XCTest versions only set it after the run stops, which
+        // is after this callback. The window-scene trap is after "All tests".
+        guard testSuite.name == "All tests", let run = testSuite.testRun else {
+            return
+        }
+        if run.executionCount > 0 && run.failureCount == 0 && run.totalFailureCount == 0 {
+            reorderTestsPassed = 1
+        }
+    }
 }
 
 /// One row of fixed height. The list lays it out through the normal item path.
@@ -48,6 +72,11 @@ final class ListViewTopReorderTests: XCTestCase {
     private let insetTop: CGFloat = 200
     private var retainedWindow: UIWindow?
 
+    override class func setUp() {
+        super.setUp()
+        XCTestObservationCenter.shared.addTestObserver(ReorderSuiteExit.shared)
+    }
+
     override func tearDown() {
         self.retainedWindow = nil
         ListViewImpl.toleratesNilDisplayLink = false
@@ -57,7 +86,10 @@ final class ListViewTopReorderTests: XCTestCase {
     /// Head 06bd644506 printed `after UIWindow(frame:)`, then `before makeKeyAndVisible`,
     /// then `caught-signal` inside `BKSHIDEventDeliveryManager`. The window stays, and
     /// it is not made key. Frame assertions still go through `ListView.transaction`.
-    /// A caught SIGTRAP writes a backtrace.
+    /// A SIGTRAP before the suite finishes writes a backtrace and exits 11. On
+    /// `eb59d9cee4` the suite passed, then `UIWindowScene` invalidation trapped on
+    /// the way out and that same handler exited 11. After the suite has succeeded,
+    /// that teardown trap exits 0.
     private func hostContentView() -> UIView {
         signal(SIGTRAP, reorderTrapHandler)
         signal(SIGABRT, reorderTrapHandler)
