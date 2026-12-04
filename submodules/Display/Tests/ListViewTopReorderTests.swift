@@ -346,4 +346,44 @@ final class ListViewTopReorderTests: XCTestCase {
         XCTAssertNotNil(list.itemNodeAtIndex(0))
         XCTAssertNotNil(list.itemNodeAtIndex(3))
     }
+
+    /// The chat list rests with the search collapsed: row 0 is `searchScrollHeight`
+    /// (54pt) above `itemOffsetInsets.top`, and that is the visible top under the
+    /// title. A message in the same second and a message in a later second are the
+    /// same transaction when one existing peer moves to row 0: one `.Down` insert
+    /// at index 0 and one later delete. Ten alternating promotions must not walk
+    /// that edge upward.
+    func testTenAlternatingPromotionsKeepTheCollapsedTitleEdge() {
+        let row: CGFloat = 76
+        let counts = [4, 8, 20]
+        let scrolls = [54, 54 + 96]
+        for count in counts {
+            for delta in scrolls {
+                let list = self.makeList(preserves: true)
+                self.populate(list, heights: Array(repeating: row, count: count))
+                let anchor = self.scroll(list, by: delta)
+                for step in 0 ..< 10 {
+                    self.promote(list, from: 1, height: row, hint: .Down)
+                    XCTAssertEqual(self.topMinY(list), anchor, accuracy: 0.5, "count \(count) scroll \(delta) step \(step + 1)")
+                    XCTAssertGreaterThanOrEqual(self.topMinY(list), anchor - 0.5)
+                }
+            }
+        }
+    }
+
+    /// A list the reader has moved down stays on that row. The promotions must not
+    /// pull row 0 back to the collapsed title.
+    func testScrolledDownPositionIsNotPulledToTheTitle() {
+        let row: CGFloat = 76
+        let list = self.makeList(preserves: true)
+        self.populate(list, heights: Array(repeating: row, count: 20))
+        let collapsedTop = self.insetTop - 54
+        let anchor = self.scroll(list, by: 54 + (3 * row))
+        XCTAssertLessThan(anchor, collapsedTop - row)
+        for step in 0 ..< 10 {
+            self.promote(list, from: 1, height: row, hint: .Down)
+            XCTAssertEqual(self.topMinY(list), anchor, accuracy: 0.5, "step \(step + 1)")
+        }
+        XCTAssertLessThan(self.topMinY(list), collapsedTop - 1)
+    }
 }

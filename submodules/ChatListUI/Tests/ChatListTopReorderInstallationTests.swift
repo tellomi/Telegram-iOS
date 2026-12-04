@@ -167,7 +167,7 @@ final class ChatListTopReorderInstallationTests: XCTestCase {
         return view
     }
 
-    private func makeInstalledNode(enabled: Bool) -> ChatListNode {
+    private func makeInstalledNode(enabled: Bool, location: ChatListControllerLocation = .chatList(groupId: .root), filter: ChatListFilter? = nil) -> ChatListNode {
         let frame = CGRect(x: 0, y: 0, width: self.width, height: self.height)
         let content = self.hostContentView()
         reorderDiag("host view ready")
@@ -182,7 +182,8 @@ final class ChatListTopReorderInstallationTests: XCTestCase {
         reorderDiag("creating ChatListNode")
         let node = ChatListNode(
             context: context,
-            location: .chatList(groupId: .root),
+            location: location,
+            chatListFilter: filter,
             previewing: false,
             fillPreloadItems: false,
             mode: .chatList(appendContacts: false),
@@ -273,10 +274,28 @@ final class ChatListTopReorderInstallationTests: XCTestCase {
         XCTAssertTrue(node.preservesTopDownInsert)
         self.populate(node)
         let anchor = self.scroll(node, by: 54)
-        self.promote(node, from: 1)
-        XCTAssertEqual(self.topMinY(node), anchor, accuracy: 0.5)
+        for step in 0 ..< 10 {
+            self.promote(node, from: 1)
+            XCTAssertEqual(self.topMinY(node), anchor, accuracy: 0.5, "step \(step + 1)")
+        }
         self.promote(node, from: 4)
         XCTAssertEqual(self.topMinY(node), anchor, accuracy: 0.5)
+    }
+
+    /// `install(on:)` runs in `ChatListNode.init` before location or filter work.
+    /// Root, archive, a forum, and a folder filter all receive the flag. A peer
+    /// picker is the same initializer with `mode: .peers`.
+    func testRootArchiveForumAndFolderInstallTheFlag() {
+        let locations: [(ChatListControllerLocation, ChatListFilter?)] = [
+            (.chatList(groupId: .root), nil),
+            (.chatList(groupId: .archive), nil),
+            (.forum(peerId: PeerId(1)), nil),
+            (.chatList(groupId: .root), .allChats)
+        ]
+        for (location, filter) in locations {
+            let node = self.makeInstalledNode(enabled: true, location: location, filter: filter)
+            XCTAssertTrue(node.preservesTopDownInsert)
+        }
     }
 
     func testNodeInstalledWhileDisabledFollowsTheUpstreamJump() {
