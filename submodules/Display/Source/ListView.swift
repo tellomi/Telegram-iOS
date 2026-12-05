@@ -1,8 +1,29 @@
 import UIKit
+import ObjectiveC
 import AsyncDisplayKit
 import SwiftSignalKit
 import UIKitRuntimeUtils
 import ObjCRuntimeUtils
+
+/// Whether `+[CADisplayLink displayLinkWithTarget:selector:]` returns an object.
+/// The Xcode 27 SDK imports `CADisplayLink(target:selector:)` as non-optional, and
+/// a hostless logic test returns nil. Messaging that nil traps `ListView` init
+/// before a transaction starts. This reads the pointer and does not install the
+/// link. The caller uses the Swift constructor only when this returns an object,
+/// so a real link is still created the same way as before.
+private func displayLinkConstructorReturnsObject(target: AnyObject, selector: Selector) -> Bool {
+    let name = NSSelectorFromString("displayLinkWithTarget:selector:")
+    guard let method = class_getClassMethod(CADisplayLink.self, name) else {
+        return false
+    }
+    typealias Constructor = @convention(c) (AnyClass, Selector, AnyObject, Selector) -> OpaquePointer?
+    let constructor = unsafeBitCast(method_getImplementation(method), to: Constructor.self)
+    // Null check only. The returned object is autoreleased into this pool and is not
+    // messaged. The caller creates the link it installs when the pointer is non-null.
+    return autoreleasepool {
+        constructor(CADisplayLink.self, name, target, selector) != nil
+    }
+}
 
 private let insertionAnimationDuration: Double = 0.4
 
@@ -196,6 +217,13 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
     public final var visualInsets: UIEdgeInsets?
     private var itemOffsetInsets: UIEdgeInsets?
     public final var dynamicVisualInsets: (() -> UIEdgeInsets)?
+    /// Chat list sets this. A `.Down` insert at index 0 then follows `listViewTopDownInsert`
+    /// so the visible edge stays. Other lists leave it false.
+    public final var preservesTopDownInsert: Bool = false
+    /// Production leaves this false, and init installs `CADisplayLink(target:selector:)`
+    /// as before. A hostless logic test sets it so a nil constructor does not trap init
+    /// before `transaction` runs. Synchronous frame updates do not need the link.
+    public static var toleratesNilDisplayLink = false
     public private(set) final var headerInsets = UIEdgeInsets()
     public private(set) final var scrollIndicatorInsets = UIEdgeInsets()
     private final var ensureTopInsetForOverlayHighlightedItems: CGFloat?
@@ -207,7 +235,7 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
 
     private let infiniteScrollSize: CGFloat
     
-    private final var displayLink: CADisplayLink!
+    private final var displayLink: CADisplayLink?
     private final var needsAnimations = false
     
     public final var rotated = false
@@ -567,20 +595,26 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
         self.view.addGestureRecognizer(tapGestureRecognizer)
         self.tapGestureRecognizer = tapGestureRecognizer
         
-        self.displayLink = CADisplayLink(target: DisplayLinkProxy(target: self), selector: #selector(DisplayLinkProxy.displayLinkEvent))
-        self.displayLink.add(to: RunLoop.main, forMode: RunLoop.Mode.common)
-        
-        if #available(iOS 15.0, iOSApplicationExtension 15.0, *) {
-            self.displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: 60.0, maximum: 120.0, preferred: 120.0)
+        let displayLinkProxy = DisplayLinkProxy(target: self)
+        let displayLinkSelector = #selector(DisplayLinkProxy.displayLinkEvent)
+        // The probe runs only when a test opted in. Production does not call it, and
+        // the link below is the same constructor, run-loop install, and pause as before.
+        let constructorReturnedNil = ListViewImpl.toleratesNilDisplayLink && !displayLinkConstructorReturnsObject(target: displayLinkProxy, selector: displayLinkSelector)
+        if !constructorReturnedNil {
+            let displayLink = CADisplayLink(target: displayLinkProxy, selector: displayLinkSelector)
+            self.displayLink = displayLink
+            displayLink.add(to: RunLoop.main, forMode: RunLoop.Mode.common)
+            if #available(iOS 15.0, iOSApplicationExtension 15.0, *) {
+                displayLink.preferredFrameRateRange = CAFrameRateRange(minimum: 60.0, maximum: 120.0, preferred: 120.0)
+            }
+            displayLink.isPaused = true
         }
-        
-        self.displayLink.isPaused = true
     }
     
     deinit {
         let _ = { () -> Void in
             self.pauseAnimations()
-            self.displayLink.invalidate()
+            self.displayLink?.invalidate()
             
             for i in (0 ..< self.itemNodes.count).reversed() {
                 var itemNode: AnyObject? = self.itemNodes[i]
@@ -607,16 +641,19 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
     }
     
     private func setNeedsAnimations() {
+        guard let displayLink = self.displayLink else {
+            return
+        }
         if !self.needsAnimations {
             self.needsAnimations = true
-            self.displayLink.isPaused = false
+            displayLink.isPaused = false
         }
     }
     
     private func pauseAnimations() {
         if self.needsAnimations {
             self.needsAnimations = false
-            self.displayLink.isPaused = true
+            self.displayLink?.isPaused = true
         }
     }
     
@@ -2039,7 +2076,32 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
             }
             
             let animated = options.contains(.AnimateInsertion)
-            
+
+            var deletedMaxYByIndex: [Int: CGFloat] = [:]
+            for node in state.nodes {
+                guard let index = node.index, deleteIndexSet.contains(index) else {
+                    continue
+                }
+                deletedMaxYByIndex[index] = node.frame.maxY
+            }
+            let topDownInsert = listViewTopDownInsert(
+                downHintAtIndexZero: insertDirectionHints[0] == .Down,
+                deletedItemIndices: deleteIndices.map { $0.index },
+                deletedMaxYByIndex: deletedMaxYByIndex,
+                itemOffsetInsetTop: state.itemOffsetInsets.top,
+                listOptsIn: self.preservesTopDownInsert
+            )
+            let forceIndexZeroDown: Bool
+            switch topDownInsert {
+            case .forceDown:
+                forceIndexZeroDown = true
+            case .dropHint:
+                forceIndexZeroDown = false
+                insertDirectionHints[0] = nil
+            case .upstream:
+                forceIndexZeroDown = false
+            }
+
             var remapDeletion: [Int: Int] = [:]
             
             var i = 0
@@ -2139,7 +2201,7 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
                 print("deleteAndInsertItemsTransaction prepare \((CACurrentMediaTime() - startTime) * 1000.0) ms")
             }
             
-            self.fillMissingNodes(synchronous: options.contains(.Synchronous), synchronousLoads: options.contains(.PreferSynchronousResourceLoading), animated: animated, customAnimationTransition: updateSizeAndInsets?.customAnimationTransition, inputAnimatedInsertIndices: animated ? insertedIndexSet : Set<Int>(), insertDirectionHints: insertDirectionHints, inputState: state, inputPreviousNodes: previousNodes, inputOperations: operations, inputCompletion: { updatedState, operations in
+            self.fillMissingNodes(synchronous: options.contains(.Synchronous), synchronousLoads: options.contains(.PreferSynchronousResourceLoading), animated: animated, customAnimationTransition: updateSizeAndInsets?.customAnimationTransition, inputAnimatedInsertIndices: animated ? insertedIndexSet : Set<Int>(), insertDirectionHints: insertDirectionHints, forceIndexZeroDown: forceIndexZeroDown, inputState: state, inputPreviousNodes: previousNodes, inputOperations: operations, inputCompletion: { updatedState, operations in
                 
                 if self.debugInfo {
                     print("fillMissingNodes completion \((CACurrentMediaTime() - startTime) * 1000.0) ms")
@@ -2354,7 +2416,7 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
         }
     }
     
-    private func fillMissingNodes(synchronous: Bool, synchronousLoads: Bool, animated: Bool, customAnimationTransition: ControlledTransition?, inputAnimatedInsertIndices: Set<Int>, insertDirectionHints: [Int: ListViewItemOperationDirectionHint], inputState: ListViewState, inputPreviousNodes: [Int: QueueLocalObject<ListViewItemNode>], inputOperations: [ListViewStateOperation], inputCompletion: @escaping (ListViewState, [ListViewStateOperation]) -> Void) {
+    private func fillMissingNodes(synchronous: Bool, synchronousLoads: Bool, animated: Bool, customAnimationTransition: ControlledTransition?, inputAnimatedInsertIndices: Set<Int>, insertDirectionHints: [Int: ListViewItemOperationDirectionHint], forceIndexZeroDown: Bool = false, inputState: ListViewState, inputPreviousNodes: [Int: QueueLocalObject<ListViewItemNode>], inputOperations: [ListViewStateOperation], inputCompletion: @escaping (ListViewState, [ListViewStateOperation]) -> Void) {
         let animatedInsertIndices = inputAnimatedInsertIndices
         var state = inputState
         let previousNodes = inputPreviousNodes
@@ -2376,7 +2438,7 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
                     assert(true)
                 }
                 
-                if let insertionPoint = state.insertionPoint(insertDirectionHints, itemCount: self.items.count) {
+                if let insertionPoint = state.insertionPoint(insertDirectionHints, itemCount: self.items.count, forceIndexZeroDown: forceIndexZeroDown) {
                     insertionItemIndexAndDirection = (insertionPoint.index, insertionPoint.direction)
                 }
                 
@@ -2396,7 +2458,7 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
                             var updatedState = state
                             var updatedOperations = operations
                             updatedState.insertNode(index, node: node, layout: layout, apply: apply, offsetDirection: insertionItemIndexAndDirection.1, animated: animated && animatedInsertIndices.contains(index), operations: &updatedOperations, itemCount: self.items.count)
-                            self.fillMissingNodes(synchronous: synchronous, synchronousLoads: synchronousLoads, animated: animated, customAnimationTransition: customAnimationTransition, inputAnimatedInsertIndices: animatedInsertIndices, insertDirectionHints: insertDirectionHints, inputState: updatedState, inputPreviousNodes: previousNodes, inputOperations: updatedOperations, inputCompletion: completion)
+                            self.fillMissingNodes(synchronous: synchronous, synchronousLoads: synchronousLoads, animated: animated, customAnimationTransition: customAnimationTransition, inputAnimatedInsertIndices: animatedInsertIndices, insertDirectionHints: insertDirectionHints, forceIndexZeroDown: forceIndexZeroDown, inputState: updatedState, inputPreviousNodes: previousNodes, inputOperations: updatedOperations, inputCompletion: completion)
                         }
                     })
                     if !tailRecurse {
